@@ -78,15 +78,41 @@ Both surfaces build queries the same way — see [`src/swecc_oss_explorer/query.
 
 - **`top` scope** — GitHub caps search queries at 256 characters, so OR-ing 100
   `repo:` qualifiers in one query isn't possible. Instead we (1) discover the
-  top repos with a single stars + recency heuristic
-  (`stars:>5000 pushed:>=last-30-days`, sorted by stars), (2) greedily pack
-  them into `repo:`-qualifier batches that each fit the 256-char budget, and
-  (3) run one live search per batch, merging and re-sorting the results. The
-  website streams batches in as they arrive, so results appear progressively.
+  top repos with a single search (`stars:>5000 pushed:>=last-30-days`,
+  server-sorted by stars) and re-rank that pool client-side by activity score
+  (see below), (2) greedily pack them into `repo:`-qualifier batches that each
+  fit the 256-char budget, and (3) run one live search per batch, merging and
+  re-sorting the results. The website streams batches in as they arrive, so
+  results appear progressively.
 - **`all` scope** — one global issue search, no repo filtering.
 
-Both steps are live on every request. The activity heuristic is deliberately
-simple and tracked in [#7](https://github.com/swecc-uw/swecc-oss-explorer/issues/7).
+Both steps are live on every request.
+
+### The "most active" heuristic
+
+"Most active" is scored per repo as `0.70 * recency + 0.20 * open-issue buzz
++ 0.10 * stars`, implemented as `activity_score()` in
+[`src/swecc_oss_explorer/discovery.py`](src/swecc_oss_explorer/discovery.py)
+and mirrored as `activityScore()` in [`web/app.js`](web/app.js) — the two must
+stay in sync. Recency decays exponentially from `pushed_at` (7-day half-life:
+pushed today scores 1.0, pushed 30 days ago ~0.05); buzz and stars are
+log-scaled `open_issues_count` and `stargazers_count`. Stars are a tiebreaker
+only, because popularity barely moves week to week while push recency does.
+All weights and reference counts are constants at the top of `discovery.py`,
+so the heuristic stays swappable.
+
+Why this shape — options considered, costed per page load:
+
+| Option | Extra API calls per load | Verdict |
+| ------ | ------------------------ | ------- |
+| Commit-activity / participation stats (`/stats/participation`, 1 call per repo) | +100 core-API calls; unauthenticated core limit is 60/hr, and stats endpoints return 202 while GitHub computes, needing retries | Rejected: unaffordable without a token, and we have no backend |
+| Recent issue/PR velocity via the search API (1 call per repo) | +100 search calls against a 10/min unauthenticated (30/min authenticated) search budget | Rejected: blows the search budget on one page load |
+| Re-rank the single-search pool on fields the response already returns (`pushed_at`, `open_issues_count`, `stargazers_count`) | 0 — still 1 search call per load | **Chosen**: live, cheap, works unauthenticated, testable offline |
+
+Known limitation: the candidate pool is still pre-filtered to `stars:>5000`,
+so a very active repo under 5,000 stars won't appear. Lifting that floor
+would need a second query (e.g. a `pushed:`-only search sorted by `updated`),
+which trades pool quality for breadth — a separate decision.
 
 ## Project structure
 

@@ -9,6 +9,14 @@ const API = "https://api.github.com";
 // Must mirror src/swecc_oss_explorer/discovery.py — keep them in sync.
 const TOP_REPO_MIN_STARS = 5000;
 const TOP_REPO_PUSHED_WITHIN_DAYS = 30;
+// Activity-score weights (mirror ACTIVITY_* in discovery.py): recency carries
+// the score, open-issue buzz is second, stars are a tiebreaker only.
+const ACTIVITY_WEIGHT_RECENCY = 0.7;
+const ACTIVITY_WEIGHT_OPEN_ISSUES = 0.2;
+const ACTIVITY_WEIGHT_STARS = 0.1;
+const ACTIVITY_PUSH_HALF_LIFE_DAYS = 7;
+const ACTIVITY_OPEN_ISSUES_REFERENCE = 1000;
+const ACTIVITY_STARS_REFERENCE = 100000;
 const DEFAULT_LABELS = ["good first issue", "help wanted"];
 const PER_PAGE = 30;
 
@@ -141,6 +149,26 @@ function topRepoQuery() {
   return `stars:>${TOP_REPO_MIN_STARS} pushed:>=${since} archived:false`;
 }
 
+/* Mirrors activity_score() in src/swecc_oss_explorer/discovery.py: 0.7 *
+   push recency (7-day half-life) + 0.2 * log-scaled open issues + 0.1 *
+   log-scaled stars, using only fields the search response already returns.
+   Missing/invalid pushed_at scores 0 on recency instead of throwing. */
+function activityScore(repo) {
+  const logScaled = (value, reference) =>
+    Math.min(1, Math.log10(1 + Math.max(0, value || 0)) / Math.log10(1 + reference));
+  let recency = 0;
+  const pushed = Date.parse(repo.pushed_at || "");
+  if (!Number.isNaN(pushed)) {
+    const ageDays = Math.max(0, (Date.now() - pushed) / 86400000);
+    recency = Math.pow(0.5, ageDays / ACTIVITY_PUSH_HALF_LIFE_DAYS);
+  }
+  return (
+    ACTIVITY_WEIGHT_RECENCY * recency +
+    ACTIVITY_WEIGHT_OPEN_ISSUES * logScaled(repo.open_issues_count, ACTIVITY_OPEN_ISSUES_REFERENCE) +
+    ACTIVITY_WEIGHT_STARS * logScaled(repo.stargazers_count, ACTIVITY_STARS_REFERENCE)
+  );
+}
+
 /* ---------- rendering ---------- */
 
 function skeletonGrid(n = 9) {
@@ -210,7 +238,9 @@ function chunkRepos(names, budget = 250) {
 async function ensureTopRepos() {
   if (state.topRepoNames) return state.topRepoNames;
   const data = await gh("/search/repositories", { q: topRepoQuery(), sort: "stars", per_page: 100 });
-  state.topRepoNames = data.items.map((r) => r.full_name);
+  // Same re-rank as the CLI: the API returns the pool sorted by stars, but
+  // "most active" is decided by activityScore() (see above).
+  state.topRepoNames = data.items.sort((a, b) => activityScore(b) - activityScore(a)).map((r) => r.full_name);
   return state.topRepoNames;
 }
 
